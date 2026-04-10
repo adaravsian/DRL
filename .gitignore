@@ -1,3 +1,6 @@
+venv/
+.venv/
+
 envs/
 ray_results/
 ceia_baseline_agent/
