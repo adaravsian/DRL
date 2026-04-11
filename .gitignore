@@ -1,6 +1,11 @@
 venv/
 .venv/
 
+runs/
+models*
+*params*
+*.out
+
 envs/
 ray_results/
 ceia_baseline_agent/
