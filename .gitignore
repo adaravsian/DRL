@@ -1,6 +1,9 @@
 venv/
 .venv/
 
+.claude
+.history
+
 runs/
 models*
 *params*

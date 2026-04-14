@@ -42,14 +42,14 @@ class Config:
     adam_eps: float = 1e-5
     num_episodes: int = 1000
     episode_length: int = 1000
-    sampling_horizon: int = 200
+    sampling_horizon: int = 512
     anneal_lr: bool = False
 
     # PPO hyperparameters
-    gamma: float = 0.99
+    gamma: float = 0.999
     gae_lambda: float = 0.95
-    minibatch_size: int = 128
-    update_epochs: int = 4
+    minibatch_size: int = 1024
+    update_epochs: int = 2
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
@@ -114,16 +114,16 @@ def main(args: Config):
     optimizer = optim.Adam(team0_agent.parameters(), lr=args.learning_rate, eps=args.adam_eps)
 
     # -------------------------------------------------------------------------
-    # Rollout storage — (sampling_horizon, num_agents, ...)
-    # env e occupies agent slots [e*TEAM_SIZE : (e+1)*TEAM_SIZE]
+    # Rollout storage — (sampling_horizon, num_envs, ...)
+    # network runs once per env per step; joint actions cover both agents
     # -------------------------------------------------------------------------
-    obs      = torch.zeros((args.sampling_horizon, num_agents, obs_dim)).to(device)
-    team_obs = torch.zeros((args.sampling_horizon, num_agents, obs_dim * 2)).to(device)
-    actions  = torch.zeros((args.sampling_horizon, num_agents, len(action_branches)), dtype=torch.long).to(device)
-    logprobs = torch.zeros((args.sampling_horizon, num_agents)).to(device)
-    rewards  = torch.zeros((args.sampling_horizon, num_agents)).to(device)
-    dones    = torch.zeros((args.sampling_horizon, num_agents)).to(device)
-    values   = torch.zeros((args.sampling_horizon, num_agents)).to(device)
+    num_branches = len(action_branches)
+    team_obs = torch.zeros((args.sampling_horizon, num_envs, obs_dim * 2)).to(device)
+    actions  = torch.zeros((args.sampling_horizon, num_envs, num_branches * 2), dtype=torch.long).to(device)
+    logprobs = torch.zeros((args.sampling_horizon, num_envs)).to(device)
+    rewards  = torch.zeros((args.sampling_horizon, num_envs)).to(device)
+    dones    = torch.zeros((args.sampling_horizon, num_envs)).to(device)
+    values   = torch.zeros((args.sampling_horizon, num_envs)).to(device)
 
     # -------------------------------------------------------------------------
     # Per-env state
@@ -135,7 +135,7 @@ def main(args: Config):
         torch.FloatTensor(np.array([ro[i] for i in range(4)])).to(device)
         for ro in raw_obs_list
     ]
-    next_done_all = torch.zeros(num_agents).to(device)
+    next_done_all = torch.zeros(num_envs).to(device)
     episode_rewards = [torch.zeros(4).to(device) for _ in range(num_envs)]
 
     num_policy_updates_per_ep = args.episode_length // args.sampling_horizon
@@ -157,46 +157,36 @@ def main(args: Config):
 
         start_step = episode_step
         for step in range(args.sampling_horizon):
-            # Build batched obs tensors for all envs (GPU, sequential — fast)
-            t0_obs_parts  = []
+            # Build batched team obs — one per env (GPU, sequential — fast)
             t0_team_parts = []
-            t1_obs_parts  = []
             t1_team_parts = []
             for e in range(num_envs):
-                t0_obs_parts.append(next_obs_all[e][TEAM0])   # (2, obs_dim)
-                t1_obs_parts.append(next_obs_all[e][TEAM1])
-                t0_team = torch.cat([next_obs_all[e][0], next_obs_all[e][1]]).unsqueeze(0).expand(TEAM_SIZE, -1)
-                t1_team = torch.cat([next_obs_all[e][2], next_obs_all[e][3]]).unsqueeze(0).expand(TEAM_SIZE, -1)
-                t0_team_parts.append(t0_team)
-                t1_team_parts.append(t1_team)
+                t0_team_parts.append(torch.cat([next_obs_all[e][0], next_obs_all[e][1]]).unsqueeze(0))
+                t1_team_parts.append(torch.cat([next_obs_all[e][2], next_obs_all[e][3]]).unsqueeze(0))
 
-            all_t0_obs  = torch.cat(t0_obs_parts,  dim=0)   # (num_agents, obs_dim)
-            all_t0_team = torch.cat(t0_team_parts, dim=0)   # (num_agents, obs_dim*2)
-            all_t1_obs  = torch.cat(t1_obs_parts,  dim=0)
+            all_t0_team = torch.cat(t0_team_parts, dim=0)   # (num_envs, obs_dim*2)
             all_t1_team = torch.cat(t1_team_parts, dim=0)
 
-            obs[step]      = all_t0_obs
             team_obs[step] = all_t0_team
             dones[step]    = next_done_all
 
             with torch.no_grad():
-                action, logprob, _, value = team0_agent.get_action_and_value(all_t0_obs, all_t0_team)
+                action, logprob, _, value = team0_agent.get_action_and_value(all_t0_team)
                 values[step] = value.flatten()
             actions[step]  = action
             logprobs[step] = logprob
 
             with torch.no_grad():
-                action1, _, _, _ = team1_agent.get_action_and_value(all_t1_obs, all_t1_team)
+                action1, _, _, _ = team1_agent.get_action_and_value(all_t1_team)
 
-            # Build per-env action dicts (CPU copy before threading)
+            # Build per-env action dicts — split joint action at num_branches
             env_actions = []
             for e in range(num_envs):
-                s = e * TEAM_SIZE
                 env_actions.append({
-                    0: action[s].cpu().numpy(),
-                    1: action[s + 1].cpu().numpy(),
-                    2: action1[s].cpu().numpy(),
-                    3: action1[s + 1].cpu().numpy(),
+                    0: action[e, :num_branches].cpu().numpy(),
+                    1: action[e, num_branches:].cpu().numpy(),
+                    2: action1[e, :num_branches].cpu().numpy(),
+                    3: action1[e, num_branches:].cpu().numpy(),
                 })
 
             # Step all envs in parallel — threads block on Unity socket I/O
@@ -205,15 +195,11 @@ def main(args: Config):
 
             # Collect results
             for e, (raw_obs_e, raw_reward_e, raw_done_e, _) in enumerate(results):
-                s = e * TEAM_SIZE
-                rewards[step, s:s+TEAM_SIZE] = torch.FloatTensor(
-                    [raw_reward_e[i] for i in TEAM0]
-                ).to(device)
+                rewards[step, e] = float(sum(raw_reward_e[i] for i in TEAM0))
                 next_obs_all[e] = torch.FloatTensor(
                     np.array([raw_obs_e[i] for i in range(4)])
                 ).to(device)
-                done_val = float(raw_done_e["__all__"])
-                next_done_all[s:s+TEAM_SIZE] = done_val
+                next_done_all[e] = float(raw_done_e["__all__"])
                 episode_rewards[e] += torch.FloatTensor(
                     [raw_reward_e[i] for i in range(4)]
                 ).to(device)
@@ -233,7 +219,7 @@ def main(args: Config):
                     next_obs_all[e] = torch.FloatTensor(
                         np.array([raw_reset[i] for i in range(4)])
                     ).to(device)
-                    next_done_all[s:s+TEAM_SIZE] = 0.0
+                    next_done_all[e] = 0.0
 
             episode_step += 1
 
@@ -249,7 +235,6 @@ def main(args: Config):
                 os.mkdir(f"./saved_params_{run_name}/ep{current_episode}")
             except FileExistsError:
                 pass
-            torch.save(obs,      f"./saved_params_{run_name}/ep{current_episode}/obs_ep{current_episode}.pt")
             torch.save(actions,  f"./saved_params_{run_name}/ep{current_episode}/actions_ep{current_episode}.pt")
             torch.save(logprobs, f"./saved_params_{run_name}/ep{current_episode}/logprobs_ep{current_episode}.pt")
             torch.save(rewards,  f"./saved_params_{run_name}/ep{current_episode}/rewards_ep{current_episode}.pt")
@@ -259,10 +244,10 @@ def main(args: Config):
         # Bootstrap value for all envs combined
         with torch.no_grad():
             next_t0_team_all = torch.cat([
-                torch.cat([next_obs_all[e][0], next_obs_all[e][1]]).unsqueeze(0).expand(TEAM_SIZE, -1)
+                torch.cat([next_obs_all[e][0], next_obs_all[e][1]]).unsqueeze(0)
                 for e in range(num_envs)
-            ], dim=0)  # (num_agents, obs_dim*2)
-            next_value = team0_agent.get_value(next_t0_team_all).reshape(1, -1)  # (1, num_agents)
+            ], dim=0)  # (num_envs, obs_dim*2)
+            next_value = team0_agent.get_value(next_t0_team_all).reshape(1, -1)  # (1, num_envs)
 
             advantages = torch.zeros_like(rewards).to(device)
             lastgaelam = 0
@@ -279,26 +264,25 @@ def main(args: Config):
                 )
             returns = advantages + values
 
-        # Flatten: (sampling_horizon, num_agents, ...) -> (sampling_horizon * num_agents, ...)
-        b_obs        = obs.reshape(-1, obs_dim)
+        # Flatten: (sampling_horizon, num_envs, ...) -> (sampling_horizon * num_envs, ...)
         b_team_obs   = team_obs.reshape(-1, obs_dim * 2)
         b_logprobs   = logprobs.reshape(-1)
-        b_actions    = actions.reshape(-1, len(action_branches))
+        b_actions    = actions.reshape(-1, num_branches * 2)
         b_advantages = advantages.reshape(-1)
         b_returns    = returns.reshape(-1)
         b_values     = values.reshape(-1)
 
         # Optimizing the policy and value network
-        b_inds = np.arange(len(b_obs))
+        b_inds = np.arange(args.sampling_horizon * num_envs)
         clipfracs = []
         for epoch in range(args.update_epochs):
             np.random.shuffle(b_inds)
-            for start in range(0, len(b_obs), args.minibatch_size):
+            for start in range(0, args.sampling_horizon * num_envs, args.minibatch_size):
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
 
                 _, newlogprob, entropy, newvalue = team0_agent.get_action_and_value(
-                    b_obs[mb_inds], b_team_obs[mb_inds], b_actions.long()[mb_inds]
+                    b_team_obs[mb_inds], b_actions.long()[mb_inds]
                 )
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()

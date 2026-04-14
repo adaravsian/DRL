@@ -13,7 +13,7 @@ from torch.utils.tensorboard import SummaryWriter
 import soccer_twos
 
 from agent_architectures import Agent
-
+import ipdb
 
 TEAM0 = [0, 1]   # learner team (gradients computed here)
 TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
@@ -40,24 +40,24 @@ class Config:
     adam_eps: float = 1e-5
     num_episodes: int = 1000
     episode_length: int = 1000         # max steps per episode
-    sampling_horizon: int = 200        # steps collected between policy updates
+    sampling_horizon: int = 512        # steps collected between policy updates
     anneal_lr: bool = False
 
     # PPO hyperparameters
-    gamma: float = 0.99
+    gamma: float = 0.999
     gae_lambda: float = 0.95
-    minibatch_size: int = 128
-    update_epochs: int = 4
+    minibatch_size: int = 1024
+    update_epochs: int = 2
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.01
+    ent_coef: float = 0.05
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = None
 
     # Self-play: sync opponent weights every N policy updates
-    selfplay_update_interval: int = 50
+    self_play_update_interval: int = 50
 
 
 def main(args: Config):
@@ -110,16 +110,16 @@ def main(args: Config):
     optimizer = optim.Adam(team0_agent.parameters(), lr=args.learning_rate, eps=args.adam_eps)
 
     # -------------------------------------------------------------------------
-    # Rollout storage — (sampling_horizon, TEAM_SIZE, ...)
-    # We only store team 0 transitions for training
+    # Rollout storage — one entry per step (network runs once per team per step)
+    # actions are joint: (sampling_horizon, num_branches * 2)
     # -------------------------------------------------------------------------
-    obs      = torch.zeros((args.sampling_horizon, TEAM_SIZE, obs_dim)).to(device)
-    team_obs = torch.zeros((args.sampling_horizon, TEAM_SIZE, obs_dim * 2)).to(device)
-    actions  = torch.zeros((args.sampling_horizon, TEAM_SIZE, len(action_branches)), dtype=torch.long).to(device)
-    logprobs = torch.zeros((args.sampling_horizon, TEAM_SIZE)).to(device)
-    rewards  = torch.zeros((args.sampling_horizon, TEAM_SIZE)).to(device)
-    dones    = torch.zeros((args.sampling_horizon, TEAM_SIZE)).to(device)
-    values   = torch.zeros((args.sampling_horizon, TEAM_SIZE)).to(device)
+    num_branches = len(action_branches)
+    team_obs = torch.zeros((args.sampling_horizon, obs_dim * 2)).to(device)
+    actions  = torch.zeros((args.sampling_horizon, num_branches * 2), dtype=torch.long).to(device)
+    logprobs = torch.zeros(args.sampling_horizon).to(device)
+    rewards  = torch.zeros(args.sampling_horizon).to(device)
+    dones    = torch.zeros(args.sampling_horizon).to(device)
+    values   = torch.zeros(args.sampling_horizon).to(device)
 
     # -------------------------------------------------------------------------
     # Initial reset
@@ -153,37 +153,34 @@ def main(args: Config):
         # collect data for policy update
         start_step = episode_step
         for step in range(0, args.sampling_horizon):
-            # Build team observations (concat both teammates' obs) for centralized critic
-            team0_obs_step = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0).expand(TEAM_SIZE, -1)  # (2, obs_dim*2)
-            team1_obs_step = torch.cat([next_obs[2], next_obs[3]]).unsqueeze(0).expand(TEAM_SIZE, -1)  # (2, obs_dim*2)
+            # Build team observations (concat both teammates' obs) — shape (1, obs_dim*2)
+            team0_obs_step = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0)
+            team1_obs_step = torch.cat([next_obs[2], next_obs[3]]).unsqueeze(0)
 
-            obs[step]      = next_obs[TEAM0]
-            team_obs[step] = team0_obs_step
-            dones[step]    = next_done[TEAM0]
-
-            with torch.no_grad():
-                action, logprob, _, value = team0_agent.get_action_and_value(
-                    next_obs[TEAM0], team0_obs_step
-                )
-                values[step] = value.flatten()
-            actions[step]  = action
-            logprobs[step] = logprob
+            team_obs[step] = team0_obs_step[0]
+            dones[step]    = next_done[0]
 
             with torch.no_grad():
-                action1, _, _, _ = team1_agent.get_action_and_value(
-                    next_obs[TEAM1], team1_obs_step
-                )
+                action, logprob, _, value = team0_agent.get_action_and_value(team0_obs_step)
+                values[step]   = value.item()
+            actions[step]  = action[0]
+            logprobs[step] = logprob[0]
 
-            # Step the environment
+            with torch.no_grad():
+                action1, _, _, _ = team1_agent.get_action_and_value(team1_obs_step)
+
+            # Split joint actions: first num_branches = agent 0, next = agent 1
             env_action = {
-                0: action[0].cpu().numpy(),
-                1: action[1].cpu().numpy(),
-                2: action1[0].cpu().numpy(),
-                3: action1[1].cpu().numpy(),
+                0: action[0, :num_branches].cpu().numpy(),
+                1: action[0, num_branches:].cpu().numpy(),
+                2: action1[0, :num_branches].cpu().numpy(),
+                3: action1[0, num_branches:].cpu().numpy(),
             }
-            raw_obs, raw_reward, raw_done, _ = env.step(env_action)
+            raw_obs, raw_reward, raw_done, info = env.step(env_action)
+            ipdb.set_trace()
+            print(info.keys())
 
-            rewards[step] = torch.FloatTensor([raw_reward[i] for i in TEAM0]).to(device)
+            rewards[step] = float(sum(raw_reward[i] for i in TEAM0))
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.full((4,), float(raw_done["__all__"])).to(device)
             episode_rewards += torch.FloatTensor([raw_reward[i] for i in range(4)]).to(device)
@@ -209,7 +206,6 @@ def main(args: Config):
                 os.mkdir(f"./saved_params_{run_name}/ep{current_episode}")
             except FileExistsError:
                 pass
-            torch.save(obs,      f"./saved_params_{run_name}/ep{current_episode}/obs_ep{current_episode}.pt")
             torch.save(actions,  f"./saved_params_{run_name}/ep{current_episode}/actions_ep{current_episode}.pt")
             torch.save(logprobs, f"./saved_params_{run_name}/ep{current_episode}/logprobs_ep{current_episode}.pt")
             torch.save(rewards,  f"./saved_params_{run_name}/ep{current_episode}/rewards_ep{current_episode}.pt")
@@ -218,43 +214,41 @@ def main(args: Config):
 
         # bootstrap value if not done
         with torch.no_grad():
-            next_team0_obs = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0).expand(TEAM_SIZE, -1)
-            next_value = team0_agent.get_value(next_team0_obs).reshape(1, -1)  # (1, TEAM_SIZE)
-            advantages = torch.zeros_like(rewards).to(device)
+            next_team0_obs = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0)
+            next_value = team0_agent.get_value(next_team0_obs).item()
+            advantages = torch.zeros(args.sampling_horizon).to(device)
             lastgaelam = 0
             for t in reversed(range(args.sampling_horizon)):
                 if t == args.sampling_horizon - 1:
-                    nextnonterminal = 1.0 - next_done[TEAM0]
+                    nextnonterminal = 1.0 - next_done[0].item()
                     nextvalues = next_value
                 else:
-                    nextnonterminal = 1.0 - dones[t + 1]
-                    nextvalues = values[t + 1]
-                delta = rewards[t] + args.gamma * nextvalues * nextnonterminal - values[t]
+                    nextnonterminal = 1.0 - dones[t + 1].item()
+                    nextvalues = values[t + 1].item()
+                delta = rewards[t].item() + args.gamma * nextvalues * nextnonterminal - values[t].item()
                 advantages[t] = lastgaelam = (
                     delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
                 )
             returns = advantages + values
 
-        # flatten the batch: (sampling_horizon, TEAM_SIZE, ...) -> (sampling_horizon * TEAM_SIZE, ...)
-        b_obs        = obs.reshape(-1, obs_dim)
-        b_team_obs   = team_obs.reshape(-1, obs_dim * 2)
-        b_logprobs   = logprobs.reshape(-1)
-        b_actions    = actions.reshape(-1, len(action_branches))
-        b_advantages = advantages.reshape(-1)
-        b_returns    = returns.reshape(-1)
-        b_values     = values.reshape(-1)
+        b_team_obs   = team_obs
+        b_logprobs   = logprobs
+        b_actions    = actions
+        b_advantages = advantages
+        b_returns    = returns
+        b_values     = values
 
         # Optimizing the policy and value network
-        b_inds = np.arange(len(b_obs))
+        b_inds = np.arange(args.sampling_horizon)
         clipfracs = []
         for epoch in range(args.update_epochs):
             np.random.shuffle(b_inds)
-            for start in range(0, len(b_obs), args.minibatch_size):
+            for start in range(0, args.sampling_horizon, args.minibatch_size):
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
 
                 _, newlogprob, entropy, newvalue = team0_agent.get_action_and_value(
-                    b_obs[mb_inds], b_team_obs[mb_inds], b_actions.long()[mb_inds]
+                    b_team_obs[mb_inds], b_actions.long()[mb_inds]
                 )
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()
@@ -304,7 +298,7 @@ def main(args: Config):
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
         # self-play: sync team 1 weights with latest team 0 policy
-        if update % args.selfplay_update_interval == 0:
+        if update % args.self_play_update_interval == 0:
             team1_agent.load_state_dict(copy.deepcopy(team0_agent.state_dict()))
             print(f"[self-play] synced team1 weights at update {update}")
 
