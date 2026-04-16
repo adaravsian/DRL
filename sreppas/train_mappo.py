@@ -13,11 +13,13 @@ from torch.utils.tensorboard import SummaryWriter
 import soccer_twos
 
 from agent_architectures import Agent
-import ipdb
+# import ipdb
 
 TEAM0 = [0, 1]   # learner team (gradients computed here)
 TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
 TEAM_SIZE = 2
+GOAL = np.array([15.0, 0.0], dtype=np.float32)   # TEAM0 attacks right goal
+SHAPING_ALPHA = 0.1
 
 
 @dataclass
@@ -38,26 +40,26 @@ class Config:
     # Training schedule (same structure as original)
     learning_rate: float = 2.5e-4
     adam_eps: float = 1e-5
-    num_episodes: int = 1000
+    num_episodes: int = 10000
     episode_length: int = 1000         # max steps per episode
-    sampling_horizon: int = 512        # steps collected between policy updates
-    anneal_lr: bool = False
+    sampling_horizon: int = 1024       # steps collected between policy updates
+    anneal_lr: bool = True
 
     # PPO hyperparameters
-    gamma: float = 0.999
+    gamma: float = 0.99
     gae_lambda: float = 0.95
-    minibatch_size: int = 1024
-    update_epochs: int = 2
+    minibatch_size: int = 256
+    update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.05
+    ent_coef: float = 0.005
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    target_kl: float = None
+    target_kl: float = 0.02
 
     # Self-play: sync opponent weights every N policy updates
-    self_play_update_interval: int = 50
+    self_play_update_interval: int = 100
 
 
 def main(args: Config):
@@ -128,14 +130,16 @@ def main(args: Config):
     # next_obs: (4, obs_dim) — all agents; index with TEAM0/TEAM1 to split teams
     next_obs = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
     next_done = torch.zeros(4).to(device)
+    prev_ball_to_goal = None
 
-    num_policy_updates_per_ep = args.episode_length // args.sampling_horizon
+    num_policy_updates_per_ep = max(1, args.episode_length // args.sampling_horizon)
     num_policy_updates_total  = args.num_episodes * num_policy_updates_per_ep
 
     num_updates_for_this_ep = 0
     current_episode = 1
     episode_step = 0
     episode_rewards = torch.zeros(4).to(device)
+    episode_team0_shaped_reward = 0.0
     start_time = time.time()
 
     """
@@ -177,10 +181,24 @@ def main(args: Config):
                 3: action1[0, num_branches:].cpu().numpy(),
             }
             raw_obs, raw_reward, raw_done, info = env.step(env_action)
-            ipdb.set_trace()
-            print(info.keys())
+            # ipdb.set_trace()
 
-            rewards[step] = float(sum(raw_reward[i] for i in TEAM0))
+            ball_pos = info[0]["ball_info"]["position"]
+            ball_to_goal = np.linalg.norm(ball_pos - GOAL)
+
+            if prev_ball_to_goal is None:
+                progress_reward = 0.0
+            else:
+                progress_reward = SHAPING_ALPHA * (prev_ball_to_goal - ball_to_goal)
+                progress_reward = float(np.clip(progress_reward, -0.05, 0.05))
+
+            prev_ball_to_goal = ball_to_goal
+
+            team_env_reward = float(sum(raw_reward[i] for i in TEAM0))
+            shaped_reward = team_env_reward + progress_reward
+            rewards[step] = shaped_reward
+            episode_team0_shaped_reward += shaped_reward
+
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.full((4,), float(raw_done["__all__"])).to(device)
             episode_rewards += torch.FloatTensor([raw_reward[i] for i in range(4)]).to(device)
@@ -192,6 +210,8 @@ def main(args: Config):
                 raw_obs = env.reset()
                 next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
                 next_done = torch.zeros(4).to(device)
+
+                prev_ball_to_goal = None
 
         episode_rewards_accum = episode_rewards.clone()
         end_step = episode_step - 1
@@ -319,6 +339,7 @@ def main(args: Config):
             writer.add_scalar("losses/clipfrac",           np.mean(clipfracs),     current_episode)
             writer.add_scalar("losses/explained_variance", explained_var,          current_episode)
             writer.add_scalar("charts/mean_episodic_return", episode_rewards.mean().item(), current_episode)
+            writer.add_scalar("charts/team0_shaped_return", episode_team0_shaped_reward, current_episode)
 
             for agent_idx in range(4):
                 writer.add_scalar(
@@ -352,6 +373,7 @@ def main(args: Config):
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.zeros(4).to(device)
             episode_rewards = torch.zeros(4).to(device)
+            episode_team0_shaped_reward = 0.0
 
             current_episode += 1
             num_updates_for_this_ep = 0

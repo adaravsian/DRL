@@ -25,7 +25,6 @@ class Agent(nn.Module):
         self.shared_network = nn.Sequential(
             self.layer_init(nn.Linear(2*obs_dim, 256)),
             nn.ReLU(),
-            nn.Dropout(),
             self.layer_init(nn.Linear(256, 512)),
             nn.ReLU(),
             self.layer_init(nn.Linear(512, 256)),
