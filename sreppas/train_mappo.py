@@ -20,6 +20,8 @@ TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
 TEAM_SIZE = 2
 GOAL = np.array([15.0, 0.0], dtype=np.float32)   # TEAM0 attacks right goal
 SHAPING_ALPHA = 0.1
+BALL_APPROACH_ALPHA = 0.03
+BALL_ADVANCE_ALPHA = 0.02
 
 
 @dataclass
@@ -131,6 +133,8 @@ def main(args: Config):
     next_obs = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
     next_done = torch.zeros(4).to(device)
     prev_ball_to_goal = None
+    prev_team0_ball_dist = None
+    prev_ball_x = None
 
     num_policy_updates_per_ep = max(1, args.episode_length // args.sampling_horizon)
     num_policy_updates_total  = args.num_episodes * num_policy_updates_per_ep
@@ -183,8 +187,13 @@ def main(args: Config):
             raw_obs, raw_reward, raw_done, info = env.step(env_action)
             # ipdb.set_trace()
 
+            team0_positions = [info[i]["player_info"]["position"] for i in TEAM0]
             ball_pos = info[0]["ball_info"]["position"]
             ball_to_goal = np.linalg.norm(ball_pos - GOAL)
+            team0_ball_dist = float(
+                np.mean([np.linalg.norm(player_pos - ball_pos) for player_pos in team0_positions])
+            )
+            ball_x = float(ball_pos[0])
 
             if prev_ball_to_goal is None:
                 progress_reward = 0.0
@@ -192,10 +201,24 @@ def main(args: Config):
                 progress_reward = SHAPING_ALPHA * (prev_ball_to_goal - ball_to_goal)
                 progress_reward = float(np.clip(progress_reward, -0.05, 0.05))
 
+            if prev_team0_ball_dist is None:
+                approach_reward = 0.0
+            else:
+                approach_reward = BALL_APPROACH_ALPHA * (prev_team0_ball_dist - team0_ball_dist)
+                approach_reward = float(np.clip(approach_reward, -0.02, 0.02))
+
+            if prev_ball_x is None:
+                advance_reward = 0.0
+            else:
+                advance_reward = BALL_ADVANCE_ALPHA * (ball_x - prev_ball_x)
+                advance_reward = float(np.clip(advance_reward, -0.02, 0.02))
+
             prev_ball_to_goal = ball_to_goal
+            prev_team0_ball_dist = team0_ball_dist
+            prev_ball_x = ball_x
 
             team_env_reward = float(sum(raw_reward[i] for i in TEAM0))
-            shaped_reward = team_env_reward + progress_reward
+            shaped_reward = team_env_reward + progress_reward + approach_reward + advance_reward
             rewards[step] = shaped_reward
             episode_team0_shaped_reward += shaped_reward
 
@@ -212,6 +235,8 @@ def main(args: Config):
                 next_done = torch.zeros(4).to(device)
 
                 prev_ball_to_goal = None
+                prev_team0_ball_dist = None
+                prev_ball_x = None
 
         episode_rewards_accum = episode_rewards.clone()
         end_step = episode_step - 1
