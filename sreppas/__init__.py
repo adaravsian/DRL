@@ -12,8 +12,8 @@ from .agent_architectures import Agent
 _DEFAULT_MODEL = os.path.join(
     os.path.dirname(__file__),
     "..",
-    "models_soccer_mappo__1__1775882569",
-    "agent_1000.pth",
+    "models_soccer_mappo__1__1776547712",
+    "agent_200.pth",
 )
 
 OBS_DIM = 336
@@ -33,6 +33,8 @@ class MAPPOAgent(AgentInterface):
         self.agent.load_state_dict(state_dict)
         self.agent.eval()
 
+        self.lstm_state = self.agent.get_initial_state(batch_size=1, device=self.device)
+
     @torch.no_grad()
     def act(self, observation: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
         """
@@ -50,14 +52,18 @@ class MAPPOAgent(AgentInterface):
 
         team_obs = np.concatenate(obs_list)  # (OBS_DIM * 2,)
         team_obs_t = torch.tensor(team_obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+        done_t = torch.zeros(1, device=self.device)
 
-        actions = {}
-        for pid in player_ids:
-            obs_t = torch.tensor(
-                observation[pid], dtype=torch.float32, device=self.device
-            ).unsqueeze(0)
+        # One forward pass gives actions for all 6 branches (3 per agent)
+        action_t, _, _, _, self.lstm_state = self.agent.get_action_and_value(
+            team_obs_t, self.lstm_state, done_t
+        )
+        # action_t shape: (1, 6) — first 3 branches for agent 0, last 3 for agent 1
+        action_np = action_t.squeeze(0).cpu().numpy()
 
-            action_t, _, _, _ = self.agent.get_action_and_value(obs_t, team_obs_t)
-            actions[pid] = action_t.squeeze(0).cpu().numpy()
-
+        num_branches = len(ACTION_BRANCHES)
+        actions = {
+            pid: action_np[i * num_branches : (i + 1) * num_branches]
+            for i, pid in enumerate(player_ids)
+        }
         return actions

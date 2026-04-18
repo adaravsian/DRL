@@ -1,6 +1,8 @@
 venv/
 .venv/
 
+sreppas_aug/
+
 .claude
 .history
 

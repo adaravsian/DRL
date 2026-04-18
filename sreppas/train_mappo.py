@@ -13,6 +13,7 @@ from torch.utils.tensorboard import SummaryWriter
 import soccer_twos
 
 from agent_architectures import Agent
+from eval_vs_ceia import CeiaTeamAgent, run_eval
 import ipdb
 
 TEAM0 = [0, 1]   # learner team (gradients computed here)
@@ -27,6 +28,8 @@ class Config:
     torch_deterministic: bool = True
     cuda: bool = True
     render: bool = False
+    
+    worker_id = 6
 
     # Logging / saving
     track: bool = False                # set True to enable wandb
@@ -35,18 +38,25 @@ class Config:
     save_model: bool = True
     save_model_freq: int = 100         # save every N episodes
 
-    # Training schedule (same structure as original)
+    # Training schedule
     learning_rate: float = 2.5e-4
     adam_eps: float = 1e-5
     num_episodes: int = 1000
     episode_length: int = 1000         # max steps per episode
     sampling_horizon: int = 512        # steps collected between policy updates
-    anneal_lr: bool = False
+    anneal_lr: bool = False            # linear LR decay (overridden by cosine scheduler when False)
 
-    # PPO hyperparameters
-    gamma: float = 0.999
+    # LR scheduler — CosineAnnealingWarmRestarts
+    # T_0: policy updates in first cycle; doubles each restart (T_mult=2)
+    lr_t0: int = 200                   # first restart after 200 policy updates
+    lr_t_mult: int = 2                 # cycle length multiplier after each restart
+    lr_eta_min: float = 1e-6           # minimum learning rate
+
+    # PPO hyperparameters (Updated for BPTT)
+    gamma: float = 0.99
     gae_lambda: float = 0.95
-    minibatch_size: int = 1024
+    seq_len: int = 16                  # BPTT sequence length
+    num_minibatches: int = 8           # Number of mini-batches to divide sequences into
     update_epochs: int = 2
     norm_adv: bool = True
     clip_coef: float = 0.2
@@ -58,6 +68,15 @@ class Config:
 
     # Self-play: sync opponent weights every N policy updates
     self_play_update_interval: int = 50
+
+    # Evaluation vs CEIA baseline
+    # 100 games per update is too slow (~10-30 s/game with Unity + Ray overhead).
+    # Use eval_freq to run eval only every N policy updates, and keep num_eval_games
+    # small for a fast sanity check. Increase num_eval_games offline for accurate stats.
+    eval_freq: int = 50          # run eval every N policy updates
+    num_eval_games: int = 20     # games per evaluation run
+    eval_worker_id: int = 7      # separate Unity process (must differ from worker_id)
+
 
 
 def main(args: Config):
@@ -92,14 +111,21 @@ def main(args: Config):
     # -------------------------------------------------------------------------
     # Environment
     # -------------------------------------------------------------------------
-    env = soccer_twos.make(render=args.render)
+    env = soccer_twos.make(render=args.render, worker_id=args.worker_id)
     obs_dim = env.observation_space.shape[0]                # 336
     action_branches = list(env.action_space.nvec)           # [3, 3, 3]
     print(f"obs_dim={obs_dim}, action_branches={action_branches}")
 
     # -------------------------------------------------------------------------
+    # Evaluation environment + CEIA baseline agent
+    # -------------------------------------------------------------------------
+    print("Loading CEIA baseline agent...")
+    eval_env = soccer_twos.make(render=False, worker_id=args.eval_worker_id)
+    ceia_agent = CeiaTeamAgent()
+    print("CEIA baseline agent loaded.")
+
+    # -------------------------------------------------------------------------
     # Agents — one shared network per team
-    # team0_agent is the learner; team1_agent is a frozen self-play copy
     # -------------------------------------------------------------------------
     team0_agent = Agent(obs_dim, action_branches).to(device)
     team1_agent = Agent(obs_dim, action_branches).to(device)
@@ -108,10 +134,15 @@ def main(args: Config):
         p.requires_grad_(False)
 
     optimizer = optim.Adam(team0_agent.parameters(), lr=args.learning_rate, eps=args.adam_eps)
+    scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        optimizer,
+        T_0=args.lr_t0,
+        T_mult=args.lr_t_mult,
+        eta_min=args.lr_eta_min,
+    )
 
     # -------------------------------------------------------------------------
-    # Rollout storage — one entry per step (network runs once per team per step)
-    # actions are joint: (sampling_horizon, num_branches * 2)
+    # Rollout storage 
     # -------------------------------------------------------------------------
     num_branches = len(action_branches)
     team_obs = torch.zeros((args.sampling_horizon, obs_dim * 2)).to(device)
@@ -121,13 +152,20 @@ def main(args: Config):
     dones    = torch.zeros(args.sampling_horizon).to(device)
     values   = torch.zeros(args.sampling_horizon).to(device)
 
+    # LSTM hidden states stored at each step for use during the update phase
+    hidden_size = team0_agent.hidden_size
+    lstm_h_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+    lstm_c_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+
     # -------------------------------------------------------------------------
     # Initial reset
     # -------------------------------------------------------------------------
     raw_obs = env.reset()
-    # next_obs: (4, obs_dim) — all agents; index with TEAM0/TEAM1 to split teams
     next_obs = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
     next_done = torch.zeros(4).to(device)
+
+    next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
+    next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
 
     num_policy_updates_per_ep = args.episode_length // args.sampling_horizon
     num_policy_updates_total  = args.num_episodes * num_policy_updates_per_ep
@@ -138,38 +176,43 @@ def main(args: Config):
     episode_rewards = torch.zeros(4).to(device)
     start_time = time.time()
 
-    """
-    load a pre-trained agent if needed:
-    """
-    # team0_agent.load_state_dict(torch.load("./models_.../agent_X.pth"))
+    n_wins_team0 = 0
+    n_draws_team0 = 0
+    n_losses_team0 = 0
+    current_game_rewards = torch.zeros(4).to(device)
+    episode_start_time = time.time()
 
     for update in range(1, num_policy_updates_total + 1):
-        # annealing the learning rate if instructed to do so
         if args.anneal_lr:
             frac = 1.0 - (update - 1.0) / num_policy_updates_total
-            lrnow = frac * args.learning_rate
-            optimizer.param_groups[0]["lr"] = lrnow
+            optimizer.param_groups[0]["lr"] = frac * args.learning_rate
+        else:
+            scheduler.step(update - 1)
 
-        # collect data for policy update
         start_step = episode_step
         for step in range(0, args.sampling_horizon):
-            # Build team observations (concat both teammates' obs) — shape (1, obs_dim*2)
             team0_obs_step = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0)
             team1_obs_step = torch.cat([next_obs[2], next_obs[3]]).unsqueeze(0)
 
             team_obs[step] = team0_obs_step[0]
             dones[step]    = next_done[0]
+            
+            lstm_h_buf[step] = next_lstm_state0[0]
+            lstm_c_buf[step] = next_lstm_state0[1]
 
             with torch.no_grad():
-                action, logprob, _, value = team0_agent.get_action_and_value(team0_obs_step)
+                action, logprob, _, value, next_lstm_state0 = team0_agent.get_action_and_value(
+                    team0_obs_step, next_lstm_state0, next_done[0:1]
+                )
                 values[step]   = value.item()
             actions[step]  = action[0]
             logprobs[step] = logprob[0]
 
             with torch.no_grad():
-                action1, _, _, _ = team1_agent.get_action_and_value(team1_obs_step)
+                action1, _, _, _, next_lstm_state1 = team1_agent.get_action_and_value(
+                    team1_obs_step, next_lstm_state1, next_done[0:1]
+                )
 
-            # Split joint actions: first num_branches = agent 0, next = agent 1
             env_action = {
                 0: action[0, :num_branches].cpu().numpy(),
                 1: action[0, num_branches:].cpu().numpy(),
@@ -177,45 +220,49 @@ def main(args: Config):
                 3: action1[0, num_branches:].cpu().numpy(),
             }
             raw_obs, raw_reward, raw_done, info = env.step(env_action)
-            ipdb.set_trace()
-            print(info.keys())
+            # ipdb.set_trace()
 
             rewards[step] = float(sum(raw_reward[i] for i in TEAM0))
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.full((4,), float(raw_done["__all__"])).to(device)
             episode_rewards += torch.FloatTensor([raw_reward[i] for i in range(4)]).to(device)
+            current_game_rewards += torch.FloatTensor([raw_reward[i] for i in range(4)]).to(device)
 
             episode_step += 1
 
-            # reset on episode boundary
             if any(raw_done.values()):
+                team0_game_reward = current_game_rewards[TEAM0].sum().item()
+                if team0_game_reward > 0:
+                    n_wins_team0 += 1
+                elif team0_game_reward < 0:
+                    n_losses_team0 += 1
+                else:
+                    n_draws_team0 += 1
+                current_game_rewards = torch.zeros(4).to(device)
+
                 raw_obs = env.reset()
                 next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
-                next_done = torch.zeros(4).to(device)
+                # Do NOT reset next_done to zeros here. Keep it as 1.0 so that the
+                # next iteration stores the episode boundary correctly in dones[step].
+                # It will become 0 again naturally on the next env.step() call (line 208).
+                next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
+                next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
 
         episode_rewards_accum = episode_rewards.clone()
         end_step = episode_step - 1
 
-        # save rollout tensors periodically (mirrors original save logic)
         if args.save_model and current_episode % args.save_model_freq == 0:
-            try:
-                os.mkdir(f"./saved_params_{run_name}")
-            except FileExistsError:
-                pass
-            try:
-                os.mkdir(f"./saved_params_{run_name}/ep{current_episode}")
-            except FileExistsError:
-                pass
+            os.makedirs(f"./saved_params_{run_name}/ep{current_episode}", exist_ok=True)
             torch.save(actions,  f"./saved_params_{run_name}/ep{current_episode}/actions_ep{current_episode}.pt")
             torch.save(logprobs, f"./saved_params_{run_name}/ep{current_episode}/logprobs_ep{current_episode}.pt")
             torch.save(rewards,  f"./saved_params_{run_name}/ep{current_episode}/rewards_ep{current_episode}.pt")
             torch.save(dones,    f"./saved_params_{run_name}/ep{current_episode}/dones_ep{current_episode}.pt")
             torch.save(values,   f"./saved_params_{run_name}/ep{current_episode}/values_ep{current_episode}.pt")
 
-        # bootstrap value if not done
         with torch.no_grad():
             next_team0_obs = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0)
-            next_value = team0_agent.get_value(next_team0_obs).item()
+            next_value, _ = team0_agent.get_value(next_team0_obs, next_lstm_state0, next_done[0:1])
+            next_value = next_value.item()
             advantages = torch.zeros(args.sampling_horizon).to(device)
             lastgaelam = 0
             for t in reversed(range(args.sampling_horizon)):
@@ -238,48 +285,75 @@ def main(args: Config):
         b_returns    = returns
         b_values     = values
 
-        # Optimizing the policy and value network
-        b_inds = np.arange(args.sampling_horizon)
+        # -------------------------------------------------------------------------
+        # PPO UPDATE (Fixed for BPTT sequences)
+        # -------------------------------------------------------------------------
+        assert args.sampling_horizon % args.seq_len == 0, "sampling_horizon must be divisible by seq_len"
+        num_sequences = args.sampling_horizon // args.seq_len
+        seq_minibatch_size = num_sequences // args.num_minibatches
+        
+        b_seq_inds = np.arange(num_sequences)
         clipfracs = []
+        
         for epoch in range(args.update_epochs):
-            np.random.shuffle(b_inds)
-            for start in range(0, args.sampling_horizon, args.minibatch_size):
-                end = start + args.minibatch_size
-                mb_inds = b_inds[start:end]
-
-                _, newlogprob, entropy, newvalue = team0_agent.get_action_and_value(
-                    b_team_obs[mb_inds], b_actions.long()[mb_inds]
+            np.random.shuffle(b_seq_inds)
+            
+            for start_seq in range(0, num_sequences, seq_minibatch_size):
+                end_seq = start_seq + seq_minibatch_size
+                mb_seq_inds = b_seq_inds[start_seq:end_seq]
+                
+                mb_inds = np.zeros((seq_minibatch_size, args.seq_len), dtype=np.int64)
+                for i, seq_idx in enumerate(mb_seq_inds):
+                    mb_inds[i] = np.arange(seq_idx * args.seq_len, (seq_idx + 1) * args.seq_len)
+                
+                flat_mb_inds = mb_inds.flatten()
+                
+                # Fetch starting hidden states for these sequences
+                start_steps = mb_seq_inds * args.seq_len
+                mb_lstm_h = lstm_h_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                mb_lstm_c = lstm_c_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                
+                # Reshape rollout data into (batch_size, seq_len, ...)
+                mb_obs     = b_team_obs[flat_mb_inds].view(seq_minibatch_size, args.seq_len, -1)
+                mb_actions = b_actions.long()[flat_mb_inds].view(seq_minibatch_size, args.seq_len, -1)
+                mb_dones   = dones[flat_mb_inds].view(seq_minibatch_size, args.seq_len)
+                
+                _, newlogprob, entropy, newvalue, _ = team0_agent.get_action_and_value(
+                    mb_obs, (mb_lstm_h, mb_lstm_c), mb_dones, mb_actions
                 )
-                logratio = newlogprob - b_logprobs[mb_inds]
+                
+                # Flatten outputs to compute standard PPO loss over flat indices
+                newlogprob = newlogprob.view(-1)
+                newvalue   = newvalue.view(-1)
+                entropy    = entropy.view(-1)
+                
+                logratio = newlogprob - b_logprobs[flat_mb_inds]
                 ratio = logratio.exp()
 
                 with torch.no_grad():
                     old_approx_kl = (-logratio).mean()
-                    approx_kl    = ((ratio - 1) - logratio).mean()
-                    clipfracs   += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
+                    approx_kl     = ((ratio - 1) - logratio).mean()
+                    clipfracs    += [((ratio - 1.0).abs() > args.clip_coef).float().mean().item()]
 
-                mb_advantages = b_advantages[mb_inds]
+                mb_advantages = b_advantages[flat_mb_inds]
                 if args.norm_adv:
                     mb_advantages = (mb_advantages - mb_advantages.mean()) / (
                         mb_advantages.std() + 1e-8
                     )
 
-                # Policy loss
                 pg_loss1 = -mb_advantages * ratio
                 pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
                 pg_loss  = torch.max(pg_loss1, pg_loss2).mean()
 
-                # Value loss
-                newvalue = newvalue.view(-1)
                 if args.clip_vloss:
-                    v_loss_unclipped = (newvalue - b_returns[mb_inds]) ** 2
-                    v_clipped = b_values[mb_inds] + torch.clamp(
-                        newvalue - b_values[mb_inds], -args.clip_coef, args.clip_coef
+                    v_loss_unclipped = (newvalue - b_returns[flat_mb_inds]) ** 2
+                    v_clipped = b_values[flat_mb_inds] + torch.clamp(
+                        newvalue - b_values[flat_mb_inds], -args.clip_coef, args.clip_coef
                     )
-                    v_loss_clipped = (v_clipped - b_returns[mb_inds]) ** 2
+                    v_loss_clipped = (v_clipped - b_returns[flat_mb_inds]) ** 2
                     v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
                 else:
-                    v_loss = 0.5 * ((newvalue - b_returns[mb_inds]) ** 2).mean()
+                    v_loss = 0.5 * ((newvalue - b_returns[flat_mb_inds]) ** 2).mean()
 
                 entropy_loss = entropy.mean()
                 loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
@@ -297,10 +371,29 @@ def main(args: Config):
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
-        # self-play: sync team 1 weights with latest team 0 policy
         if update % args.self_play_update_interval == 0:
             team1_agent.load_state_dict(copy.deepcopy(team0_agent.state_dict()))
             print(f"[self-play] synced team1 weights at update {update}")
+
+        if update % args.eval_freq == 0:
+            print(f"[eval] running {args.num_eval_games} games vs CEIA baseline...")
+            eval_start = time.time()
+            eval_wins, eval_draws, eval_losses = run_eval(
+                team0_agent, ceia_agent, eval_env,
+                args.num_eval_games, device, len(action_branches),
+            )
+            eval_duration = time.time() - eval_start
+            eval_win_rate = eval_wins / args.num_eval_games
+            writer.add_scalar("eval/wins_vs_ceia",    eval_wins,    update)
+            writer.add_scalar("eval/draws_vs_ceia",   eval_draws,   update)
+            writer.add_scalar("eval/losses_vs_ceia",  eval_losses,  update)
+            writer.add_scalar("eval/win_rate_vs_ceia", eval_win_rate, update)
+            writer.add_scalar("eval/duration_s",      eval_duration, update)
+            print(
+                f"[eval] update {update} | "
+                f"W={eval_wins} D={eval_draws} L={eval_losses} "
+                f"win_rate={eval_win_rate:.2f} ({eval_duration:.1f}s)"
+            )
 
         num_updates_for_this_ep += 1
         print(
@@ -309,7 +402,6 @@ def main(args: Config):
         )
 
         if num_updates_for_this_ep == num_policy_updates_per_ep:
-            # episode finished — log and reset
             writer.add_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], current_episode)
             writer.add_scalar("losses/value_loss",         v_loss.item(),          current_episode)
             writer.add_scalar("losses/policy_loss",        pg_loss.item(),         current_episode)
@@ -331,32 +423,40 @@ def main(args: Config):
             writer.add_scalar("charts/team1_return", episode_rewards_accum[TEAM1].sum().item(), current_episode)
             writer.add_scalar("charts/episode", current_episode, current_episode)
 
+            duration = time.time() - episode_start_time
+            writer.add_scalar("charts/duration",       duration,       current_episode)
+            writer.add_scalar("charts/n_wins_team0",   n_wins_team0,   current_episode)
+            writer.add_scalar("charts/n_draws_team0",  n_draws_team0,  current_episode)
+            writer.add_scalar("charts/n_losses_team0", n_losses_team0, current_episode)
+
             print(f"Finished episode {current_episode}, with {num_policy_updates_per_ep} policy updates")
             print(f"Mean episodic return: {episode_rewards.mean().item():.4f}")
             print(f"Team 0 return: {episode_rewards_accum[TEAM0].sum().item():.4f} | Team 1 return: {episode_rewards_accum[TEAM1].sum().item():.4f}")
             print("*******************************")
 
             if args.save_model and current_episode % args.save_model_freq == 0:
-                try:
-                    os.mkdir(f"./models_{run_name}")
-                except FileExistsError:
-                    pass
+                os.makedirs(f"./models_{run_name}", exist_ok=True)
                 torch.save(
                     team0_agent.state_dict(),
                     f"./models_{run_name}/agent_{current_episode}.pth",
                 )
                 print("model saved")
 
-            # start a new episode
             raw_obs = env.reset()
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.zeros(4).to(device)
             episode_rewards = torch.zeros(4).to(device)
+            n_wins_team0 = 0
+            n_draws_team0 = 0
+            n_losses_team0 = 0
+            current_game_rewards = torch.zeros(4).to(device)
+            episode_start_time = time.time()
 
             current_episode += 1
             num_updates_for_this_ep = 0
 
     env.close()
+    eval_env.close()
     writer.close()
 
 
