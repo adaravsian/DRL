@@ -70,9 +70,10 @@ class _CeiaNet(nn.Module):
 class CeiaTeamAgent(AgentInterface):
     """CEIA PPO baseline loaded directly from the checkpoint."""
 
-    def __init__(self, env=None):
+    def __init__(self, env=None, device="cpu"):
         super().__init__()
-        self.net = _CeiaNet()
+        self.device = device
+        self.net = _CeiaNet().to(self.device)
 
         weights = _load_ceia_weights()
 
@@ -92,15 +93,21 @@ class CeiaTeamAgent(AgentInterface):
     def act(self, observation):
         """observation: {player_id: np.ndarray(336,)}"""
         actions = {}
-        for player_id, obs in observation.items():
-            obs_t = torch.FloatTensor(obs).unsqueeze(0)
-            logits = self.net(obs_t).squeeze(0)       # (9,)
+        player_ids = list(observation.keys())
+        obs_list = [observation[pid] for pid in player_ids]
+        
+        # Batch observations to compute all at once on the correct device
+        obs_t = torch.FloatTensor(np.array(obs_list)).to(self.device)  # (N, 336)
+        logits = self.net(obs_t)  # (N, 9)
+        
+        for idx, player_id in enumerate(player_ids):
+            player_logits = logits[idx]
             # sample from each of the 3 branches independently
             action = torch.stack([
-                torch.distributions.Categorical(logits=logits[i*3:(i+1)*3]).sample()
+                torch.distributions.Categorical(logits=player_logits[i*3:(i+1)*3]).sample()
                 for i in range(3)
             ])
-            actions[player_id] = action.numpy()
+            actions[player_id] = action.cpu().numpy()
         return actions
 
 

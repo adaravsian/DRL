@@ -13,20 +13,19 @@ from torch.utils.tensorboard import SummaryWriter
 import soccer_twos
 
 from agent_architectures import Agent
-<<<<<<< HEAD
 from eval_vs_ceia import CeiaTeamAgent, run_eval
 import ipdb
-=======
-# import ipdb
->>>>>>> origin/adar
 
 TEAM0 = [0, 1]   # learner team (gradients computed here)
 TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
 TEAM_SIZE = 2
+
 GOAL = np.array([15.0, 0.0], dtype=np.float32)   # TEAM0 attacks right goal
 SHAPING_ALPHA = 0.1
 BALL_APPROACH_ALPHA = 0.03
 BALL_ADVANCE_ALPHA = 0.02
+
+REWARD_SCALE = 0.01 # in case rewards are too large and cause gradient issues
 
 
 @dataclass
@@ -37,7 +36,7 @@ class Config:
     cuda: bool = True
     render: bool = False
     
-    worker_id = 6
+    worker_id = 8
 
     # Logging / saving
     track: bool = False                # set True to enable wandb
@@ -51,9 +50,9 @@ class Config:
     adam_eps: float = 1e-5
     num_episodes: int = 10000
     episode_length: int = 1000         # max steps per episode
-<<<<<<< HEAD
-    sampling_horizon: int = 512        # steps collected between policy updates
-    anneal_lr: bool = False            # linear LR decay (overridden by cosine scheduler when False)
+    sampling_horizon: int = 1024       # steps collected between policy updates
+    anneal_lr: bool = True
+    use_scheduler: bool = False           # use CosineAnnealingWarmRestarts; ignored when anneal_lr=True
 
     # LR scheduler — CosineAnnealingWarmRestarts
     # T_0: policy updates in first cycle; doubles each restart (T_mult=2)
@@ -61,27 +60,18 @@ class Config:
     lr_t_mult: int = 2                 # cycle length multiplier after each restart
     lr_eta_min: float = 1e-6           # minimum learning rate
 
-    # PPO hyperparameters (Updated for BPTT)
+    # PPO hyperparameters
     gamma: float = 0.99
     gae_lambda: float = 0.95
     seq_len: int = 16                  # BPTT sequence length
     num_minibatches: int = 8           # Number of mini-batches to divide sequences into
-    update_epochs: int = 2
-=======
-    sampling_horizon: int = 1024       # steps collected between policy updates
-    anneal_lr: bool = True
-
-    # PPO hyperparameters
-    gamma: float = 0.99
-    gae_lambda: float = 0.95
     minibatch_size: int = 256
     update_epochs: int = 4
->>>>>>> origin/adar
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
     ent_coef: float = 0.005
-    vf_coef: float = 0.5
+    vf_coef: float = 1
     max_grad_norm: float = 0.5
     target_kl: float = 0.02
 
@@ -94,7 +84,7 @@ class Config:
     # small for a fast sanity check. Increase num_eval_games offline for accurate stats.
     eval_freq: int = 50          # run eval every N policy updates
     num_eval_games: int = 20     # games per evaluation run
-    eval_worker_id: int = 7      # separate Unity process (must differ from worker_id)
+    eval_worker_id: int = 10     # separate Unity process (must differ from worker_id)
 
 
 
@@ -140,7 +130,7 @@ def main(args: Config):
     # -------------------------------------------------------------------------
     print("Loading CEIA baseline agent...")
     eval_env = soccer_twos.make(render=False, worker_id=args.eval_worker_id)
-    ceia_agent = CeiaTeamAgent()
+    ceia_agent = CeiaTeamAgent(device=device)
     print("CEIA baseline agent loaded.")
 
     # -------------------------------------------------------------------------
@@ -153,12 +143,14 @@ def main(args: Config):
         p.requires_grad_(False)
 
     optimizer = optim.Adam(team0_agent.parameters(), lr=args.learning_rate, eps=args.adam_eps)
-    scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        optimizer,
-        T_0=args.lr_t0,
-        T_mult=args.lr_t_mult,
-        eta_min=args.lr_eta_min,
-    )
+    scheduler = None
+    if args.use_scheduler and not args.anneal_lr:
+        scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            optimizer,
+            T_0=args.lr_t0,
+            T_mult=args.lr_t_mult,
+            eta_min=args.lr_eta_min,
+        )
 
     # -------------------------------------------------------------------------
     # Rollout storage 
@@ -186,17 +178,16 @@ def main(args: Config):
     prev_team0_ball_dist = None
     prev_ball_x = None
 
-<<<<<<< HEAD
     next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
     next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
-
-    num_policy_updates_per_ep = args.episode_length // args.sampling_horizon
+    num_policy_updates_per_ep = max(1, args.episode_length // args.sampling_horizon)
     num_policy_updates_total  = args.num_episodes * num_policy_updates_per_ep
 
     num_updates_for_this_ep = 0
     current_episode = 1
     episode_step = 0
     episode_rewards = torch.zeros(4).to(device)
+    episode_team0_shaped_reward = 0.0
     start_time = time.time()
 
     n_wins_team0 = 0
@@ -209,7 +200,7 @@ def main(args: Config):
         if args.anneal_lr:
             frac = 1.0 - (update - 1.0) / num_policy_updates_total
             optimizer.param_groups[0]["lr"] = frac * args.learning_rate
-        else:
+        elif scheduler is not None:
             scheduler.step(update - 1)
 
         start_step = episode_step
@@ -245,7 +236,41 @@ def main(args: Config):
             raw_obs, raw_reward, raw_done, info = env.step(env_action)
             # ipdb.set_trace()
 
-            rewards[step] = float(sum(raw_reward[i] for i in TEAM0))
+            team0_positions = [info[i]["player_info"]["position"] for i in TEAM0]
+            ball_pos = info[0]["ball_info"]["position"]
+            ball_to_goal = np.linalg.norm(ball_pos - GOAL)
+            team0_ball_dist = float(
+                np.mean([np.linalg.norm(player_pos - ball_pos) for player_pos in team0_positions])
+            )
+            ball_x = float(ball_pos[0])
+
+            if prev_ball_to_goal is None:
+                progress_reward = 0.0
+            else:
+                progress_reward = SHAPING_ALPHA * (prev_ball_to_goal - ball_to_goal)
+                progress_reward = float(np.clip(progress_reward, -0.05, 0.05))
+
+            if prev_team0_ball_dist is None:
+                approach_reward = 0.0
+            else:
+                approach_reward = BALL_APPROACH_ALPHA * (prev_team0_ball_dist - team0_ball_dist)
+                approach_reward = float(np.clip(approach_reward, -0.02, 0.02))
+
+            if prev_ball_x is None:
+                advance_reward = 0.0
+            else:
+                advance_reward = BALL_ADVANCE_ALPHA * (ball_x - prev_ball_x)
+                advance_reward = float(np.clip(advance_reward, -0.02, 0.02))
+
+            prev_ball_to_goal = ball_to_goal
+            prev_team0_ball_dist = team0_ball_dist
+            prev_ball_x = ball_x
+
+            team_env_reward = float(sum(raw_reward[i] for i in TEAM0))
+            shaped_reward = team_env_reward + progress_reward + approach_reward + advance_reward
+            rewards[step] = shaped_reward * REWARD_SCALE
+            episode_team0_shaped_reward += shaped_reward
+
             next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
             next_done = torch.full((4,), float(raw_done["__all__"])).to(device)
             episode_rewards += torch.FloatTensor([raw_reward[i] for i in range(4)]).to(device)
@@ -255,6 +280,12 @@ def main(args: Config):
 
             if any(raw_done.values()):
                 team0_game_reward = current_game_rewards[TEAM0].sum().item()
+                team1_game_reward = current_game_rewards[TEAM1].sum().item()
+                
+                # --- NEW: LOG THE MATCH RETURN TO TENSORBOARD IMMEDIATELY ---
+                writer.add_scalar("match/team0_return", team0_game_reward, current_episode * args.sampling_horizon + step)
+                writer.add_scalar("match/team1_return", team1_game_reward, current_episode * args.sampling_horizon + step)
+                
                 if team0_game_reward > 0:
                     n_wins_team0 += 1
                 elif team0_game_reward < 0:
@@ -270,6 +301,10 @@ def main(args: Config):
                 # It will become 0 again naturally on the next env.step() call (line 208).
                 next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
                 next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
+
+                prev_ball_to_goal = None
+                prev_team0_ball_dist = None
+                prev_ball_x = None
 
         episode_rewards_accum = episode_rewards.clone()
         end_step = episode_step - 1
@@ -434,6 +469,7 @@ def main(args: Config):
             writer.add_scalar("losses/clipfrac",           np.mean(clipfracs),     current_episode)
             writer.add_scalar("losses/explained_variance", explained_var,          current_episode)
             writer.add_scalar("charts/mean_episodic_return", episode_rewards.mean().item(), current_episode)
+            writer.add_scalar("charts/team0_shaped_return", episode_team0_shaped_reward, current_episode)
 
             for agent_idx in range(4):
                 writer.add_scalar(
@@ -455,6 +491,8 @@ def main(args: Config):
             print(f"Finished episode {current_episode}, with {num_policy_updates_per_ep} policy updates")
             print(f"Mean episodic return: {episode_rewards.mean().item():.4f}")
             print(f"Team 0 return: {episode_rewards_accum[TEAM0].sum().item():.4f} | Team 1 return: {episode_rewards_accum[TEAM1].sum().item():.4f}")
+            print(f"Team 0 shaped return: {episode_team0_shaped_reward:.4f} | Team 1 shaped return: {episode_team0_shaped_reward:.4f}")
+            
             print("*******************************")
 
             if args.save_model and current_episode % args.save_model_freq == 0:
@@ -465,15 +503,12 @@ def main(args: Config):
                 )
                 print("model saved")
 
-            raw_obs = env.reset()
-            next_obs  = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
-            next_done = torch.zeros(4).to(device)
             episode_rewards = torch.zeros(4).to(device)
             n_wins_team0 = 0
             n_draws_team0 = 0
             n_losses_team0 = 0
-            current_game_rewards = torch.zeros(4).to(device)
             episode_start_time = time.time()
+            episode_team0_shaped_reward = 0.0
 
             current_episode += 1
             num_updates_for_this_ep = 0

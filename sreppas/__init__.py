@@ -1,6 +1,5 @@
 import os
 from typing import Dict
-from glob import glob
 
 import gym
 import numpy as np
@@ -13,8 +12,8 @@ from .agent_architectures import Agent
 _DEFAULT_MODEL = os.path.join(
     os.path.dirname(__file__),
     "..",
-    "models_soccer_mappo__1__1776547712",
-    "agent_200.pth",
+    "models_soccer_mappo__1__1776556776",
+    "agent_1200.pth",
 )
 
 OBS_DIM = 336
@@ -29,8 +28,7 @@ class MAPPOAgent(AgentInterface):
         self.device = torch.device("cpu")
 
         self.agent = Agent(OBS_DIM, ACTION_BRANCHES).to(self.device)
-        model_path = _default_model_path()
-        print(f"Loading MAPPO checkpoint from {model_path}")
+        model_path = os.path.abspath(_DEFAULT_MODEL)
         state_dict = torch.load(model_path, map_location=self.device)
         self.agent.load_state_dict(state_dict)
         self.agent.eval()
