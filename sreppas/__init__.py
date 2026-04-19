@@ -1,5 +1,6 @@
 import os
 from typing import Dict
+from glob import glob
 
 import gym
 import numpy as np
@@ -28,7 +29,8 @@ class MAPPOAgent(AgentInterface):
         self.device = torch.device("cpu")
 
         self.agent = Agent(OBS_DIM, ACTION_BRANCHES).to(self.device)
-        model_path = os.path.abspath(_DEFAULT_MODEL)
+        model_path = _default_model_path()
+        print(f"Loading MAPPO checkpoint from {model_path}")
         state_dict = torch.load(model_path, map_location=self.device)
         self.agent.load_state_dict(state_dict)
         self.agent.eval()

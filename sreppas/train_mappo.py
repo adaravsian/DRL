@@ -13,12 +13,20 @@ from torch.utils.tensorboard import SummaryWriter
 import soccer_twos
 
 from agent_architectures import Agent
+<<<<<<< HEAD
 from eval_vs_ceia import CeiaTeamAgent, run_eval
 import ipdb
+=======
+# import ipdb
+>>>>>>> origin/adar
 
 TEAM0 = [0, 1]   # learner team (gradients computed here)
 TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
 TEAM_SIZE = 2
+GOAL = np.array([15.0, 0.0], dtype=np.float32)   # TEAM0 attacks right goal
+SHAPING_ALPHA = 0.1
+BALL_APPROACH_ALPHA = 0.03
+BALL_ADVANCE_ALPHA = 0.02
 
 
 @dataclass
@@ -41,8 +49,9 @@ class Config:
     # Training schedule
     learning_rate: float = 2.5e-4
     adam_eps: float = 1e-5
-    num_episodes: int = 1000
+    num_episodes: int = 10000
     episode_length: int = 1000         # max steps per episode
+<<<<<<< HEAD
     sampling_horizon: int = 512        # steps collected between policy updates
     anneal_lr: bool = False            # linear LR decay (overridden by cosine scheduler when False)
 
@@ -58,16 +67,26 @@ class Config:
     seq_len: int = 16                  # BPTT sequence length
     num_minibatches: int = 8           # Number of mini-batches to divide sequences into
     update_epochs: int = 2
+=======
+    sampling_horizon: int = 1024       # steps collected between policy updates
+    anneal_lr: bool = True
+
+    # PPO hyperparameters
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    minibatch_size: int = 256
+    update_epochs: int = 4
+>>>>>>> origin/adar
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.05
+    ent_coef: float = 0.005
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    target_kl: float = None
+    target_kl: float = 0.02
 
     # Self-play: sync opponent weights every N policy updates
-    self_play_update_interval: int = 50
+    self_play_update_interval: int = 100
 
     # Evaluation vs CEIA baseline
     # 100 games per update is too slow (~10-30 s/game with Unity + Ray overhead).
@@ -163,7 +182,11 @@ def main(args: Config):
     raw_obs = env.reset()
     next_obs = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
     next_done = torch.zeros(4).to(device)
+    prev_ball_to_goal = None
+    prev_team0_ball_dist = None
+    prev_ball_x = None
 
+<<<<<<< HEAD
     next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
     next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
 

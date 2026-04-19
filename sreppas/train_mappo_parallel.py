@@ -19,6 +19,10 @@ from agent_architectures import Agent
 TEAM0 = [0, 1]   # learner team
 TEAM1 = [2, 3]   # opponent team (frozen self-play copy)
 TEAM_SIZE = 2
+GOAL = np.array([15.0, 0.0], dtype=np.float32)
+SHAPING_ALPHA = 0.1
+BALL_APPROACH_ALPHA = 0.03
+BALL_ADVANCE_ALPHA = 0.02
 
 
 @dataclass
@@ -28,7 +32,7 @@ class Config:
     torch_deterministic: bool = True
     cuda: bool = True
     render: bool = False
-    num_envs: int = 4           # number of parallel Unity environments
+    num_envs: int = 16          # number of parallel Unity environments
 
     # Logging / saving
     track: bool = False
@@ -40,26 +44,26 @@ class Config:
     # Training schedule (same structure as train_mappo.py)
     learning_rate: float = 2.5e-4
     adam_eps: float = 1e-5
-    num_episodes: int = 1000
+    num_episodes: int = 10000
     episode_length: int = 1000
-    sampling_horizon: int = 512
-    anneal_lr: bool = False
+    sampling_horizon: int = 1024
+    anneal_lr: bool = True
 
     # PPO hyperparameters
-    gamma: float = 0.999
+    gamma: float = 0.99
     gae_lambda: float = 0.95
-    minibatch_size: int = 1024
-    update_epochs: int = 2
+    minibatch_size: int = 256
+    update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.01
+    ent_coef: float = 0.005
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    target_kl: float = None
+    target_kl: float = 0.02
 
     # Self-play: sync opponent weights every N policy updates
-    selfplay_update_interval: int = 50
+    selfplay_update_interval: int = 100
 
 
 def main(args: Config):
@@ -137,8 +141,12 @@ def main(args: Config):
     ]
     next_done_all = torch.zeros(num_envs).to(device)
     episode_rewards = [torch.zeros(4).to(device) for _ in range(num_envs)]
+    episode_team0_shaped_rewards = np.zeros(num_envs, dtype=np.float32)
+    prev_ball_to_goal = [None for _ in range(num_envs)]
+    prev_team0_ball_dist = [None for _ in range(num_envs)]
+    prev_ball_x = [None for _ in range(num_envs)]
 
-    num_policy_updates_per_ep = args.episode_length // args.sampling_horizon
+    num_policy_updates_per_ep = max(1, args.episode_length // args.sampling_horizon)
     num_policy_updates_total  = args.num_episodes * num_policy_updates_per_ep
 
     num_updates_for_this_ep = 0
@@ -150,12 +158,14 @@ def main(args: Config):
     executor = ThreadPoolExecutor(max_workers=num_envs)
 
     for update in range(1, num_policy_updates_total + 1):
+        update_wall_start = time.perf_counter()
         if args.anneal_lr:
             frac = 1.0 - (update - 1.0) / num_policy_updates_total
             lrnow = frac * args.learning_rate
             optimizer.param_groups[0]["lr"] = lrnow
 
         start_step = episode_step
+        rollout_wall_start = time.perf_counter()
         for step in range(args.sampling_horizon):
             # Build batched team obs — one per env (GPU, sequential — fast)
             t0_team_parts = []
@@ -194,8 +204,41 @@ def main(args: Config):
             results = [f.result() for f in futures]
 
             # Collect results
-            for e, (raw_obs_e, raw_reward_e, raw_done_e, _) in enumerate(results):
-                rewards[step, e] = float(sum(raw_reward_e[i] for i in TEAM0))
+            for e, (raw_obs_e, raw_reward_e, raw_done_e, info_e) in enumerate(results):
+                team0_positions = [info_e[i]["player_info"]["position"] for i in TEAM0]
+                ball_pos = info_e[0]["ball_info"]["position"]
+                ball_to_goal = np.linalg.norm(ball_pos - GOAL)
+                team0_ball_dist = float(
+                    np.mean([np.linalg.norm(player_pos - ball_pos) for player_pos in team0_positions])
+                )
+                ball_x = float(ball_pos[0])
+
+                if prev_ball_to_goal[e] is None:
+                    progress_reward = 0.0
+                else:
+                    progress_reward = SHAPING_ALPHA * (prev_ball_to_goal[e] - ball_to_goal)
+                    progress_reward = float(np.clip(progress_reward, -0.05, 0.05))
+
+                if prev_team0_ball_dist[e] is None:
+                    approach_reward = 0.0
+                else:
+                    approach_reward = BALL_APPROACH_ALPHA * (prev_team0_ball_dist[e] - team0_ball_dist)
+                    approach_reward = float(np.clip(approach_reward, -0.02, 0.02))
+
+                if prev_ball_x[e] is None:
+                    advance_reward = 0.0
+                else:
+                    advance_reward = BALL_ADVANCE_ALPHA * (ball_x - prev_ball_x[e])
+                    advance_reward = float(np.clip(advance_reward, -0.02, 0.02))
+
+                prev_ball_to_goal[e] = ball_to_goal
+                prev_team0_ball_dist[e] = team0_ball_dist
+                prev_ball_x[e] = ball_x
+
+                team_env_reward = float(sum(raw_reward_e[i] for i in TEAM0))
+                shaped_reward = team_env_reward + progress_reward + approach_reward + advance_reward
+                rewards[step, e] = shaped_reward
+                episode_team0_shaped_rewards[e] += shaped_reward
                 next_obs_all[e] = torch.FloatTensor(
                     np.array([raw_obs_e[i] for i in range(4)])
                 ).to(device)
@@ -214,15 +257,24 @@ def main(args: Config):
                         f"charts/env{e}_team1_return",
                         episode_rewards[e][[2, 3]].sum().item(), update
                     )
+                    writer.add_scalar(
+                        f"charts/env{e}_team0_shaped_return",
+                        float(episode_team0_shaped_rewards[e]), update
+                    )
                     episode_rewards[e] = torch.zeros(4).to(device)
+                    episode_team0_shaped_rewards[e] = 0.0
                     raw_reset = envs[e].reset()
                     next_obs_all[e] = torch.FloatTensor(
                         np.array([raw_reset[i] for i in range(4)])
                     ).to(device)
                     next_done_all[e] = 0.0
+                    prev_ball_to_goal[e] = None
+                    prev_team0_ball_dist[e] = None
+                    prev_ball_x[e] = None
 
             episode_step += 1
 
+        rollout_wall_time = time.perf_counter() - rollout_wall_start
         end_step = episode_step - 1
 
         # Save rollout tensors periodically
@@ -273,6 +325,7 @@ def main(args: Config):
         b_values     = values.reshape(-1)
 
         # Optimizing the policy and value network
+        optimize_wall_start = time.perf_counter()
         b_inds = np.arange(args.sampling_horizon * num_envs)
         clipfracs = []
         for epoch in range(args.update_epochs):
@@ -324,10 +377,14 @@ def main(args: Config):
             if args.target_kl is not None:
                 if approx_kl > args.target_kl:
                     break
+        optimize_wall_time = time.perf_counter() - optimize_wall_start
 
         y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
+        update_wall_time = time.perf_counter() - update_wall_start
+        env_steps_this_update = args.sampling_horizon * num_envs
+        env_steps_per_sec = env_steps_this_update / update_wall_time if update_wall_time > 0 else float("nan")
 
         # Self-play: sync team1 weights with latest team0 policy
         if update % args.selfplay_update_interval == 0:
@@ -339,6 +396,11 @@ def main(args: Config):
             f"Completed policy update {num_updates_for_this_ep} for episode {current_episode} "
             f"- used steps {start_step} through {end_step}"
         )
+        print(
+            f"[timing] update={update} rollout={rollout_wall_time:.2f}s "
+            f"optimize={optimize_wall_time:.2f}s total={update_wall_time:.2f}s "
+            f"env_steps_per_sec={env_steps_per_sec:.1f}"
+        )
 
         if num_updates_for_this_ep == num_policy_updates_per_ep:
             writer.add_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], current_episode)
@@ -349,6 +411,10 @@ def main(args: Config):
             writer.add_scalar("losses/approx_kl",          approx_kl.item(),       current_episode)
             writer.add_scalar("losses/clipfrac",           np.mean(clipfracs),     current_episode)
             writer.add_scalar("losses/explained_variance", explained_var,          current_episode)
+            writer.add_scalar("timing/rollout_seconds",    rollout_wall_time,      current_episode)
+            writer.add_scalar("timing/optimize_seconds",   optimize_wall_time,     current_episode)
+            writer.add_scalar("timing/update_seconds",     update_wall_time,       current_episode)
+            writer.add_scalar("timing/env_steps_per_sec",  env_steps_per_sec,      current_episode)
             writer.add_scalar("charts/episode", current_episode, current_episode)
 
             print(f"Finished episode {current_episode}, with {num_policy_updates_per_ep} policy updates")

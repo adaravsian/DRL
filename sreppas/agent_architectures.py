@@ -31,7 +31,9 @@ class Agent(nn.Module):
         self.encoder = nn.Sequential(
             self.layer_init(nn.Linear(2 * obs_dim, 256)),
             nn.ReLU(),
-            self.layer_init(nn.Linear(256, hidden_size)),
+            self.layer_init(nn.Linear(256, 512)),
+            nn.ReLU(),
+            self.layer_init(nn.Linear(512, 256)),
             nn.ReLU(),
         )
 
