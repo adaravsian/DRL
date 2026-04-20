@@ -26,7 +26,7 @@ SHAPING_ALPHA = 0.1
 BALL_APPROACH_ALPHA = 0.03
 BALL_ADVANCE_ALPHA = 0.02
 
-REWARD_SCALE = 0.01 # in case rewards are too large and cause gradient issues
+REWARD_SCALE = 0.1 # in case rewards are too large and cause gradient issues
 
 
 @dataclass
@@ -49,7 +49,7 @@ class Config:
     wandb_project_name: str = "soccer-twos-mappo"
     wandb_entity: str = None
     save_model: bool = True
-    save_model_freq: int = 100         # save every N episodes
+    save_model_freq: int = 50         # save every N episodes
 
     # Training schedule
     learning_rate: float = 1e-4
@@ -73,6 +73,7 @@ class Config:
     num_minibatches: int = 4           # Number of mini-batches to divide sequences into
     update_epochs: int = 4
     norm_adv: bool = True
+    normalize_rewards: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
     ent_coef: float = 0.01
@@ -332,6 +333,9 @@ def main(args: Config):
             torch.save(rewards,  f"./saved_params_{run_name}/ep{current_episode}/rewards_ep{current_episode}.pt")
             torch.save(dones,    f"./saved_params_{run_name}/ep{current_episode}/dones_ep{current_episode}.pt")
             torch.save(values,   f"./saved_params_{run_name}/ep{current_episode}/values_ep{current_episode}.pt")
+
+        if args.normalize_rewards:
+            rewards = (rewards - rewards.mean()) / (rewards.std() + 1e-8)
 
         with torch.no_grad():
             next_team0_obs = torch.cat([next_obs[0], next_obs[1]]).unsqueeze(0)
