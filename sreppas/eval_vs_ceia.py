@@ -148,9 +148,16 @@ class MAPPOTeamAgent(AgentInterface):
 # ---------------------------------------------------------------------------
 # Evaluation loop (pattern from watch.py)
 # ---------------------------------------------------------------------------
-def run_eval(agent, ceia_agent, eval_env, n_games, device, num_branches):
+def run_eval(agent, ceia_agent, eval_env, n_games, horizon_len, device, num_branches):
     """
-    Run n_games: our agent as team 0, CEIA as team 1.
+    Run exactly n_games. Each game ends on a goal OR after horizon_len steps.
+
+    Outcome per game:
+      - Our team scores first → win
+      - CEIA scores first     → loss
+      - No goal within horizon_len steps → draw
+
+    wins + losses + draws == n_games always.
     Returns (wins, draws, losses) from our agent's perspective.
     """
     our_agent = MAPPOTeamAgent(agent, device, num_branches)
@@ -158,12 +165,11 @@ def run_eval(agent, ceia_agent, eval_env, n_games, device, num_branches):
     wins = draws = losses = 0
 
     for _ in range(n_games):
-        our_agent._reset_lstm()
         obs = eval_env.reset()
-        game_reward = 0.0
-        done = False
+        our_agent._reset_lstm()
+        result = "draw"
 
-        while not done:
+        for _ in range(horizon_len):
             our_actions  = our_agent.act({0: obs[0], 1: obs[1]})
             ceia_actions = ceia_agent.act({0: obs[2], 1: obs[3]})
             actions = {
@@ -173,12 +179,15 @@ def run_eval(agent, ceia_agent, eval_env, n_games, device, num_branches):
                 3: ceia_actions[1],
             }
             obs, reward, done_dict, _ = eval_env.step(actions)
-            game_reward += reward[0] + reward[1]
-            done = done_dict["__all__"]
 
-        if game_reward > 0:
+            if done_dict["__all__"]:
+                game_reward = reward[0] + reward[1]
+                result = "win" if game_reward > 0 else "loss"
+                break
+
+        if result == "win":
             wins += 1
-        elif game_reward < 0:
+        elif result == "loss":
             losses += 1
         else:
             draws += 1

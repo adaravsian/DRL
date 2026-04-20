@@ -1,6 +1,7 @@
 import copy
 import os
 import random
+import shutil
 import time
 from dataclasses import dataclass
 
@@ -12,7 +13,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 import soccer_twos
 
-from agent_architectures import Agent
+from networks import Agent
 from eval_vs_ceia import CeiaTeamAgent, run_eval
 import ipdb
 
@@ -36,7 +37,12 @@ class Config:
     cuda: bool = True
     render: bool = False
     
-    worker_id = 8
+    _base_worker_id = random.randint(2, 49)  # chosen fresh each process launch
+    worker_id = _base_worker_id
+
+    # Architecture
+    shared: bool = False                # True: shared encoder+LSTM; False: separate actor/critic
+    hidden_size: int = 1024            # encoder output dim and LSTM hidden dim
 
     # Logging / saving
     track: bool = False                # set True to enable wandb
@@ -46,11 +52,11 @@ class Config:
     save_model_freq: int = 100         # save every N episodes
 
     # Training schedule
-    learning_rate: float = 2.5e-4
+    learning_rate: float = 1e-4
     adam_eps: float = 1e-5
     num_episodes: int = 10000
     episode_length: int = 1000         # max steps per episode
-    sampling_horizon: int = 1024       # steps collected between policy updates
+    sampling_horizon: int = 4096       # steps collected between policy updates
     anneal_lr: bool = True
     use_scheduler: bool = False           # use CosineAnnealingWarmRestarts; ignored when anneal_lr=True
 
@@ -63,15 +69,14 @@ class Config:
     # PPO hyperparameters
     gamma: float = 0.99
     gae_lambda: float = 0.95
-    seq_len: int = 16                  # BPTT sequence length
-    num_minibatches: int = 8           # Number of mini-batches to divide sequences into
-    minibatch_size: int = 256
+    seq_len: int = 128                  # BPTT sequence length
+    num_minibatches: int = 4           # Number of mini-batches to divide sequences into
     update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.2
     clip_vloss: bool = True
-    ent_coef: float = 0.005
-    vf_coef: float = 1
+    ent_coef: float = 0.01
+    vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = 0.02
 
@@ -80,11 +85,10 @@ class Config:
 
     # Evaluation vs CEIA baseline
     # 100 games per update is too slow (~10-30 s/game with Unity + Ray overhead).
-    # Use eval_freq to run eval only every N policy updates, and keep num_eval_games
-    # small for a fast sanity check. Increase num_eval_games offline for accurate stats.
-    eval_freq: int = 50          # run eval every N policy updates
-    num_eval_games: int = 20     # games per evaluation run
-    eval_worker_id: int = 10     # separate Unity process (must differ from worker_id)
+    # Use eval_freq to run eval only every N policy updates. Each game runs until a goal
+    # or sampling_horizon steps (draw). wins + losses + draws == num_eval_games always.
+    eval_freq: int = 20           # run eval every N policy updates
+    num_eval_games: int = 20     # games per eval; each ends on a goal or after sampling_horizon steps
 
 
 
@@ -109,6 +113,12 @@ def main(args: Config):
         % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
     )
 
+    _run_dir = f"runs/{run_name}"
+    os.makedirs(_run_dir, exist_ok=True)
+    _here = os.path.dirname(os.path.abspath(__file__))
+    for _src in ("networks.py", "train_mappo.py"):
+        shutil.copy(os.path.join(_here, _src), os.path.join(_run_dir, _src))
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -116,28 +126,28 @@ def main(args: Config):
 
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
     print("device:", device)
+    print(f"worker_id={args.worker_id}")
 
     # -------------------------------------------------------------------------
     # Environment
     # -------------------------------------------------------------------------
-    env = soccer_twos.make(render=args.render, worker_id=args.worker_id)
+    env = soccer_twos.make(render=args.render, worker_id=args.worker_id, time_scale=50)
     obs_dim = env.observation_space.shape[0]                # 336
     action_branches = list(env.action_space.nvec)           # [3, 3, 3]
     print(f"obs_dim={obs_dim}, action_branches={action_branches}")
 
     # -------------------------------------------------------------------------
-    # Evaluation environment + CEIA baseline agent
+    # CEIA baseline agent
     # -------------------------------------------------------------------------
     print("Loading CEIA baseline agent...")
-    eval_env = soccer_twos.make(render=False, worker_id=args.eval_worker_id)
     ceia_agent = CeiaTeamAgent(device=device)
     print("CEIA baseline agent loaded.")
 
     # -------------------------------------------------------------------------
     # Agents — one shared network per team
     # -------------------------------------------------------------------------
-    team0_agent = Agent(obs_dim, action_branches).to(device)
-    team1_agent = Agent(obs_dim, action_branches).to(device)
+    team0_agent = Agent(obs_dim, action_branches, hidden_size=args.hidden_size, shared=args.shared).to(device)
+    team1_agent = Agent(obs_dim, action_branches, hidden_size=args.hidden_size, shared=args.shared).to(device)
     team1_agent.load_state_dict(copy.deepcopy(team0_agent.state_dict()))
     for p in team1_agent.parameters():
         p.requires_grad_(False)
@@ -163,10 +173,13 @@ def main(args: Config):
     dones    = torch.zeros(args.sampling_horizon).to(device)
     values   = torch.zeros(args.sampling_horizon).to(device)
 
-    # LSTM hidden states stored at each step for use during the update phase
+    # LSTM hidden states stored at each step for BPTT during the update phase.
+    # Actor and critic states are tracked separately to support shared=False mode.
     hidden_size = team0_agent.hidden_size
-    lstm_h_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
-    lstm_c_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+    lstm_h_actor_buf  = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+    lstm_c_actor_buf  = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+    lstm_h_critic_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
+    lstm_c_critic_buf = torch.zeros((args.sampling_horizon, 1, 1, hidden_size)).to(device)
 
     # -------------------------------------------------------------------------
     # Initial reset
@@ -211,8 +224,11 @@ def main(args: Config):
             team_obs[step] = team0_obs_step[0]
             dones[step]    = next_done[0]
             
-            lstm_h_buf[step] = next_lstm_state0[0]
-            lstm_c_buf[step] = next_lstm_state0[1]
+            actor_state, critic_state = next_lstm_state0
+            lstm_h_actor_buf[step]  = actor_state[0]
+            lstm_c_actor_buf[step]  = actor_state[1]
+            lstm_h_critic_buf[step] = critic_state[0]
+            lstm_c_critic_buf[step] = critic_state[1]
 
             with torch.no_grad():
                 action, logprob, _, value, next_lstm_state0 = team0_agent.get_action_and_value(
@@ -368,16 +384,19 @@ def main(args: Config):
                 
                 # Fetch starting hidden states for these sequences
                 start_steps = mb_seq_inds * args.seq_len
-                mb_lstm_h = lstm_h_buf[start_steps].squeeze(2).permute(1, 0, 2)
-                mb_lstm_c = lstm_c_buf[start_steps].squeeze(2).permute(1, 0, 2)
-                
+                mb_actor_h  = lstm_h_actor_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                mb_actor_c  = lstm_c_actor_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                mb_critic_h = lstm_h_critic_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                mb_critic_c = lstm_c_critic_buf[start_steps].squeeze(2).permute(1, 0, 2)
+                mb_lstm_state = ((mb_actor_h, mb_actor_c), (mb_critic_h, mb_critic_c))
+
                 # Reshape rollout data into (batch_size, seq_len, ...)
                 mb_obs     = b_team_obs[flat_mb_inds].view(seq_minibatch_size, args.seq_len, -1)
                 mb_actions = b_actions.long()[flat_mb_inds].view(seq_minibatch_size, args.seq_len, -1)
                 mb_dones   = dones[flat_mb_inds].view(seq_minibatch_size, args.seq_len)
-                
+
                 _, newlogprob, entropy, newvalue, _ = team0_agent.get_action_and_value(
-                    mb_obs, (mb_lstm_h, mb_lstm_c), mb_dones, mb_actions
+                    mb_obs, mb_lstm_state, mb_dones, mb_actions
                 )
                 
                 # Flatten outputs to compute standard PPO loss over flat indices
@@ -437,8 +456,8 @@ def main(args: Config):
             print(f"[eval] running {args.num_eval_games} games vs CEIA baseline...")
             eval_start = time.time()
             eval_wins, eval_draws, eval_losses = run_eval(
-                team0_agent, ceia_agent, eval_env,
-                args.num_eval_games, device, len(action_branches),
+                team0_agent, ceia_agent, env,
+                args.num_eval_games, args.sampling_horizon, device, len(action_branches),
             )
             eval_duration = time.time() - eval_start
             eval_win_rate = eval_wins / args.num_eval_games
@@ -452,6 +471,15 @@ def main(args: Config):
                 f"W={eval_wins} D={eval_draws} L={eval_losses} "
                 f"win_rate={eval_win_rate:.2f} ({eval_duration:.1f}s)"
             )
+            # Eval used the training env — reset it and the LSTM states before resuming
+            raw_obs = env.reset()
+            next_obs = torch.FloatTensor(np.array([raw_obs[i] for i in range(4)])).to(device)
+            next_done = torch.zeros(4).to(device)
+            next_lstm_state0 = team0_agent.get_initial_state(batch_size=1, device=device)
+            next_lstm_state1 = team1_agent.get_initial_state(batch_size=1, device=device)
+            prev_ball_to_goal = None
+            prev_team0_ball_dist = None
+            prev_ball_x = None
 
         num_updates_for_this_ep += 1
         print(
@@ -514,7 +542,6 @@ def main(args: Config):
             num_updates_for_this_ep = 0
 
     env.close()
-    eval_env.close()
     writer.close()
 
 

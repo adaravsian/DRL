@@ -6,14 +6,15 @@ import numpy as np
 import torch
 from soccer_twos import AgentInterface
 
-from .agent_architectures import Agent
+from .networks import Agent
+from . import agent_architectures as _old_arch
 
 # Path to trained weights — defaults to agent_1000.pth next to this package
 _DEFAULT_MODEL = os.path.join(
     os.path.dirname(__file__),
     "..",
-    "models_soccer_mappo__1__1776556776",
-    "agent_1200.pth",
+    "models_soccer_mappo__1__1776640354",
+    "agent_100.pth",
 )
 
 OBS_DIM = 336
@@ -27,9 +28,21 @@ class MAPPOAgent(AgentInterface):
         super().__init__()
         self.device = torch.device("cpu")
 
-        self.agent = Agent(OBS_DIM, ACTION_BRANCHES).to(self.device)
         model_path = os.path.abspath(_DEFAULT_MODEL)
         state_dict = torch.load(model_path, map_location=self.device)
+
+        # Detect which class and hidden_size were used when this checkpoint was saved.
+        # Old agent_architectures.Agent: keys are "encoder.*", "actor_heads.*", "critic_network.*"
+        # New networks.Agent shared=True:  keys are "actor.encoder.*", "critic_mlp.*"
+        # New networks.Agent shared=False: keys are "actor.encoder.*", "critic_net.encoder.*"
+        if "encoder.0.weight" in state_dict:
+            # Old architecture — infer hidden_size from the encoder's last linear output dim
+            hidden_size = state_dict["encoder.4.weight"].shape[0]
+            self.agent = _old_arch.Agent(OBS_DIM, ACTION_BRANCHES, hidden_size=hidden_size).to(self.device)
+        else:
+            hidden_size = state_dict["actor.encoder.4.weight"].shape[0]
+            shared = "critic_net.encoder.0.weight" not in state_dict
+            self.agent = Agent(OBS_DIM, ACTION_BRANCHES, hidden_size=hidden_size, shared=shared).to(self.device)
         self.agent.load_state_dict(state_dict)
         self.agent.eval()
 
