@@ -14,7 +14,7 @@ _DEFAULT_MODEL = os.path.join(
     os.path.dirname(__file__),
     "..",
     "models_soccer_mappo__1__1776646810",
-    "agent_2200.pth",
+    "agent_2600.pth",
 )
 
 OBS_DIM = 336
