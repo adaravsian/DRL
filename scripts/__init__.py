@@ -13,8 +13,8 @@ from . import agent_architectures as _old_arch
 _DEFAULT_MODEL = os.path.join(
     os.path.dirname(__file__),
     "..",
-    "models_soccer_mappo__1__1776646810",
-    "agent_2600.pth",
+    "models_soccer_mappo__1__1776745685",
+    "agent_6450.pth",
 )
 
 OBS_DIM = 336
@@ -40,7 +40,11 @@ class MAPPOAgent(AgentInterface):
             hidden_size = state_dict["encoder.4.weight"].shape[0]
             self.agent = _old_arch.Agent(OBS_DIM, ACTION_BRANCHES, hidden_size=hidden_size).to(self.device)
         else:
-            hidden_size = state_dict["actor.encoder.4.weight"].shape[0]
+            encoder_weights = sorted(
+                [k for k in state_dict if k.startswith("actor.encoder.") and k.endswith(".weight")],
+                key=lambda k: int(k.split(".")[2]),
+            )   
+            hidden_size = state_dict[encoder_weights[-1]].shape[0]
             shared = "critic_net.encoder.0.weight" not in state_dict
             self.agent = Agent(OBS_DIM, ACTION_BRANCHES, hidden_size=hidden_size, shared=shared).to(self.device)
         self.agent.load_state_dict(state_dict)
